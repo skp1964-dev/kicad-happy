@@ -1196,5 +1196,96 @@ class TestSimulatorDiscoveryWindows(unittest.TestCase):
                         os.chdir(old)
 
 
+class TestLtspiceLinuxBatch(unittest.TestCase):
+    """LTspice on Linux: path form, expression dialect, log parsing.
+
+    LTspice accepts only the Windows path form under Wine, and evaluates
+    `db()` against the wrong axis in FIND/MAX/MIN, so the backend translates
+    `vdb()`/`vp()` per position and tells the parser how to read each value
+    back. These tests pin all three behaviours without needing LTspice.
+    """
+
+    def setUp(self):
+        self.backend = spice_simulator.LtspiceBackend()
+
+    def _meas(self):
+        return [
+            ("fc_sim", "when", "vdb(out)", "-3"),
+            ("phase_fc", "find", "vp(out)", "at=fc_sim"),
+            ("g1k", "find", "vdb(out)", "at=1k"),
+            ("gmax", "max", "vdb(out)"),
+            ("vout", "find", "v(out)", "at=1k"),
+            ("delta", "let", "gmax - 3"),
+        ]
+
+    def test_expressions_translated_per_position(self):
+        block = self.backend.format_measurement_block(
+            [("ac", "dec 20 100 100k")], self._meas(), "x.cir")
+        self.assertIn(".meas ac fc_sim when db(v(out))=-3", block)
+        self.assertIn(".meas ac g1k find mag(v(out)) at=1k", block)
+        self.assertIn(".meas ac gmax max mag(v(out))", block)
+        self.assertIn(".meas ac phase_fc find ph(v(out)) at=fc_sim", block)
+        self.assertIn(".meas ac vout find v(out) at=1k", block)
+        self.assertIn(".meas ac delta param gmax - 3", block)
+
+    def test_measurement_kinds_recorded(self):
+        self.backend.format_measurement_block(
+            [("ac", "dec 20 100 100k")], self._meas(), "x.cir")
+        self.assertEqual(self.backend._meas_kind["gmax"], "db")
+        self.assertEqual(self.backend._meas_kind["phase_fc"], "phase")
+        self.assertEqual(self.backend._meas_kind["vout"], "linear")
+        self.assertIn("fc_sim", self.backend._meas_when)
+
+    def test_log_parsing_matches_ltspice_output(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            deck = Path(tmp) / "x.cir"
+            deck.write_text("* t\n.end\n")
+            (Path(tmp) / "x.log").write_text(
+                "fc_sim: db(v(out))=-3 AT 1587.79229967\n"
+                "phase_fc: ph(v(out))=(30.1414329749dB,180°) at 1587.79\n"
+                "g1k: mag(v(out))=(-1.44507011621dB,0°) at 1000\n"
+                "gmax: MAX(mag(v(out)))=(-0.0171115043446dB,0°) FROM 100 TO 100000\n"
+                "vout: v(out)=(-1.44507011621dB,0°) at 1000\n"
+                "delta: gmax - 3=(9.591827dB,180°)\n",
+                encoding="utf-8")
+            self.backend.format_measurement_block(
+                [("ac", "dec 20 100 100k")], self._meas(), str(deck))
+            res = self.backend.parse_results(str(deck), "", "")
+
+        self.assertAlmostEqual(res["fc_sim"], 1587.79229967, places=4)
+        self.assertAlmostEqual(res["g1k"], -1.44507011621, places=6)
+        self.assertAlmostEqual(res["gmax"], -0.0171115043446, places=6)
+        # phase is printed as a negative real: 10^(30.1414/20) at 180 degrees
+        self.assertAlmostEqual(res["phase_fc"],
+                               -(10 ** (30.1414329749 / 20)), places=6)
+        self.assertAlmostEqual(res["vout"], 10 ** (-1.44507011621 / 20), places=6)
+        self.assertAlmostEqual(res["delta"], -3.0171115, places=4)
+
+    def test_unrelated_log_lines_ignored(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            deck = Path(tmp) / "x.cir"
+            deck.write_text("* t\n.end\n")
+            (Path(tmp) / "x.log").write_text(
+                "Circuit: Z:\\tmp\\x.cir\n"
+                "Files loaded:\n"
+                "g1k: mag(v(out))=(-1.44507011621dB,0°) at 1000\n",
+                encoding="utf-8")
+            self.backend.format_measurement_block(
+                [("ac", "dec 20 10 1k")],
+                [("g1k", "find", "vdb(out)", "at=1k")], str(deck))
+            res = self.backend.parse_results(str(deck), "", "")
+        self.assertEqual(list(res), ["g1k"])
+
+    def test_wine_path_uses_winepath_when_available(self):
+        with patch.object(spice_simulator.subprocess, "run") as run:
+            run.return_value = SimpleNamespace(returncode=0, stdout="Z:\\x\\y.cir\n")
+            self.assertEqual(self.backend._wine_path("/x/y.cir"), "Z:\\x\\y.cir")
+
+    def test_wine_path_falls_back_to_z_drive(self):
+        with patch.object(spice_simulator.subprocess, "run",
+                          side_effect=OSError("no winepath")):
+            self.assertEqual(self.backend._wine_path("/x/y.cir"), "Z:\\x\\y.cir")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

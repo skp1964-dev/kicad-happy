@@ -15,6 +15,7 @@ run_external_deck.py --simulator pspice.
 """
 
 import codecs
+import math
 import os
 import re
 import shutil
@@ -257,15 +258,23 @@ class LtspiceBackend(SimulatorBackend):
 
         try:
             if binary.startswith("wine:"):
-                # Linux via wine
+                # Linux via wine. LTspice does NOT accept a POSIX path: it
+                # exits 0 and silently writes nothing, which reads as "the
+                # simulation ran and produced no results". It needs the
+                # Windows form (Z:\tmp\...).
                 exe = binary[5:]
-                cmd = ["wine", exe, "-b", cir_file]
+                cmd = ["wine", exe, "-b", self._wine_path(cir_file)]
             else:
                 cmd = [binary, "-b", cir_file]
 
+            env = None
+            if binary.startswith("wine:"):
+                # ntlm_auth / winbind warnings are noise on every launch and
+                # would otherwise drown the real stderr in diagnostics.
+                env = {**os.environ, "WINEDEBUG": "-all"}
             result = subprocess.run(
                 cmd, capture_output=True, text=True, encoding="utf-8", errors="replace",
-                timeout=timeout, cwd=cwd,
+                timeout=timeout, cwd=cwd, env=env,
             )
             # LTspice returns 0 on success
             return result.returncode == 0, result.stdout, result.stderr
@@ -274,10 +283,51 @@ class LtspiceBackend(SimulatorBackend):
         except OSError as e:
             return False, "", str(e)
 
+    @staticmethod
+    def _wine_path(path):
+        """The Windows form of a POSIX path, for LTspice under Wine."""
+        try:
+            out = subprocess.run(["winepath", "-w", path],
+                                 capture_output=True, text=True, timeout=10)
+            if out.returncode == 0 and out.stdout.strip():
+                return out.stdout.strip()
+        except (OSError, subprocess.SubprocessError):
+            pass
+        # Default wineprefix maps Z: to /
+        return "Z:" + path.replace("/", "\\")
+
+    # ngspice's expression dialect, which the testbench templates emit.
+    _VDB_RE = re.compile(r"\bvdb\s*\(([^()]*)\)")
+    _VP_RE = re.compile(r"\bvp\s*\(([^()]*)\)")
+
+    def _ltspice_expr(self, expr, in_when):
+        """Translate vdb()/vp() into what LTspice actually evaluates.
+
+        Measured against LTspice 26.2:
+          * inside .meas WHEN, db(v(x)) works and is compared in dB;
+          * in FIND/MAX/MIN, db(v(x)) is evaluated against the wrong axis
+            (14 dB where the true answer is -1.4 dB), while mag(v(x)) is
+            correct -- LTspice prints it in dB anyway;
+          * ph(v(x)) is correct in every position.
+        So the same source expression becomes db() in a WHEN and mag()
+        elsewhere, and the parser knows how to read each one back.
+        """
+        kind = "linear"
+        if self._VDB_RE.search(expr):
+            kind = "db"
+            expr = self._VDB_RE.sub(
+                r"db(v(\1))" if in_when else r"mag(v(\1))", expr)
+        if self._VP_RE.search(expr):
+            kind = "phase"
+            expr = self._VP_RE.sub(r"ph(v(\1))", expr)
+        return expr, kind
+
     def format_measurement_block(self, analyses, measurements, output_file,
                                   extra_vars=None):
         """LTspice: .meas statements in the netlist body (no .control)."""
         lines = []
+        self._meas_kind = {}
+        self._meas_when = set()
 
         # Analysis commands (as dot commands)
         for analysis_type, spec in analyses:
@@ -290,20 +340,25 @@ class LtspiceBackend(SimulatorBackend):
             atype = analyses[0][0] if analyses else "ac"
 
             if func == "when":
-                expr, value = meas[2], meas[3]
+                expr, kind = self._ltspice_expr(meas[2], in_when=True)
+                value = meas[3]
+                self._meas_kind[name] = kind
+                self._meas_when.add(name)
                 lines.append(f".meas {atype} {name} when {expr}={value}")
             elif func == "find":
-                expr, at_spec = meas[2], meas[3]
-                lines.append(f".meas {atype} {name} find {expr} {at_spec}")
-            elif func == "max":
-                expr = meas[2]
-                lines.append(f".meas {atype} {name} max {expr}")
-            elif func == "min":
-                expr = meas[2]
-                lines.append(f".meas {atype} {name} min {expr}")
+                expr, kind = self._ltspice_expr(meas[2], in_when=False)
+                self._meas_kind[name] = kind
+                lines.append(
+                    f".meas {atype} {name} find {expr} {meas[3]}")
+            elif func in ("max", "min"):
+                expr, kind = self._ltspice_expr(meas[2], in_when=False)
+                self._meas_kind[name] = kind
+                lines.append(f".meas {atype} {name} {func} {expr}")
             elif func == "let":
-                # LTspice doesn't support let — use .param or skip
-                pass
+                # LTspice has no .control/let in a batch deck; PARAM is the
+                # equivalent and may reference earlier measurements.
+                self._meas_kind[name] = "linear"
+                lines.append(f".meas {atype} {name} param {meas[2]}")
 
         return "\n".join(lines)
 
@@ -335,20 +390,44 @@ class LtspiceBackend(SimulatorBackend):
             except (OSError, UnicodeDecodeError):
                 text = stdout
 
-        # Parse LTspice .meas output format:
-        # "meas_name: ... AT=value" or "meas_name: ... = value"
+        # LTspice 26 writes one line per measurement:
+        #   fc: db(v(out))=-3 AT 1587.79              (WHEN -> frequency)
+        #   g1k: mag(v(out))=(-1.445dB,0°) at 1000    (value in dB form)
+        #   p1: ph(v(out))=(30.14dB,180°) at 1000     (real value, negative)
+        # A complex value is printed as magnitude-in-dB plus an angle, so a
+        # negative real number shows up as a positive dB with 180°.
+        meas_line = re.compile(r"^(\w+):\s*(.*)$")
+        pair = re.compile(
+            r"=\(\s*([-+0-9.eE]+)\s*dB\s*,\s*([-+0-9.eE]+)\s*°\s*\)")
+        at = re.compile(r"\bAT\s+([-+0-9.eE]+)", re.IGNORECASE)
+        plain = re.compile(r"=\s*([-+0-9.eE]+)")
+        kinds = getattr(self, "_meas_kind", {})
+        when = getattr(self, "_meas_when", set())
+
         for line in text.splitlines():
-            line = line.strip()
-            # Pattern: "name: ... = value" (end of line)
-            m = re.match(r'^(\w+):\s+.*?=\s*(' + _NUM + r')', line)
-            if m:
-                results[m.group(1)] = float(m.group(2))
+            m = meas_line.match(line.strip())
+            if not m:
                 continue
-            # Pattern: "  AT=value" (continuation line)
-            m = re.match(r'^\s+AT=(' + _NUM + r')', line)
-            if m:
-                # Associate with the previous measurement
-                pass  # Handled by the main pattern above
+            name = m.group(1)
+            if kinds and name not in kinds:
+                continue
+            if name in when:
+                hit = at.search(line)
+                if hit:
+                    results[name] = float(hit.group(1))
+                continue
+            hit = pair.search(line)
+            if hit:
+                db, angle = float(hit.group(1)), float(hit.group(2))
+                if kinds.get(name) == "db":
+                    results[name] = db            # already the dB we asked for
+                else:
+                    results[name] = (10 ** (db / 20.0)
+                                     * math.cos(math.radians(angle)))
+                continue
+            hit = plain.search(line)
+            if hit:
+                results[name] = float(hit.group(1))
 
         return results
 
